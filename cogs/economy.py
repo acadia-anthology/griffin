@@ -3,6 +3,7 @@ import io
 import json
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -13,6 +14,7 @@ from discord.ext import commands, tasks
 
 from utils import cards, levels
 from utils.emoji_images import compress_emoji
+from utils.weekly import latest_week_boundary
 from utils.emojis import _FALLBACKS, emoji as _emoji, load_application_emojis
 
 VOICE_TICK_MINUTES = 5
@@ -614,6 +616,48 @@ class ChannelSetGroup(GriffinModGroup):
             where = f"only in {target.mention} (and threads inside it)"
         await interaction.response.send_message(f"✅ Sprints can now be started and scheduled {where}.")
 
+    @app_commands.command(
+        name="weekly-report", description="Choose where the Monday weekly sprint report is posted (blank = off)."
+    )
+    @app_commands.describe(channel="Paste a channel or thread ID/link, or #mention it (blank = turn the report off)")
+    async def weekly_report(self, interaction: discord.Interaction, channel: str = None):
+        if not (channel or "").strip():
+            await self.db.set_weekly_report_channel(interaction.guild.id, None)
+            await interaction.response.send_message("✅ The weekly sprint report is turned off.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        target = await _resolve_channel_ref(interaction.guild, channel)
+        if target is None:
+            await interaction.followup.send(
+                "❌ I couldn't find that channel. Paste its **ID** or **link**, or a #mention (in Discord: "
+                "right-click it → Copy ID, with Developer Mode on). If it's private, make sure I've been added "
+                "to it.", ephemeral=True)
+            return
+        if isinstance(target, discord.ForumChannel):
+            await interaction.followup.send(
+                "❌ I can't post straight into a forum. Pick a text channel, or a specific post/thread inside it.",
+                ephemeral=True)
+            return
+        perms = target.permissions_for(interaction.guild.me)
+        can_send = perms.send_messages_in_threads if isinstance(target, discord.Thread) else perms.send_messages
+        missing = [label for label, ok in (("View Channel", perms.view_channel), ("Send Messages", can_send),
+                                           ("Embed Links", perms.embed_links)) if not ok]
+        if missing:
+            await interaction.followup.send(
+                f"❌ I can't post in {target.mention} yet — I'm missing **{', '.join(missing)}** there. "
+                f"Give me that, then run this again.", ephemeral=True)
+            return
+        now = datetime.utcnow()
+        this_week = latest_week_boundary(now)
+        # Weeks that already ended are treated as done, so setting a channel never dumps an old report in it.
+        await self.db.save_weekly_report(interaction.guild.id, this_week, None)
+        await self.db.set_weekly_report_channel(interaction.guild.id, target.id)
+        first = (this_week + timedelta(days=7)).replace(tzinfo=timezone.utc)
+        await interaction.followup.send(
+            f"✅ The weekly sprint report will post in {target.mention} every Monday at 06:15 UTC. The next one is "
+            f"{discord.utils.format_dt(first, 'F')} ({discord.utils.format_dt(first, 'R')}) and covers the week "
+            f"before it.", ephemeral=True)
+
 
 class RemoveEmojiView(discord.ui.View):
     def __init__(self, owner_id: int, emoji: discord.Emoji, registry: dict, used_by_griffin: bool):
@@ -953,6 +997,8 @@ class StaffGroup(GriffinModGroup):
                 "gets archived to",
                 "**/staff channelset sprint** `<id or link>` — Restrict sprints to a channel, forum or "
                 "thread (paste its ID); leave blank to allow anywhere",
+                "**/staff channelset weekly-report** `<id or link>` — Where the weekly sprint report posts "
+                "(Mondays 06:15 UTC); leave blank to turn it off",
                 "**/staff emoji add|remove|list** — Upload, remove or review the emojis Griffin uses",
                 "**/race schedule** — Schedule a sprint ahead of time (one at a time). Start with a time "
                 "like `14:30` (your own timezone, asked once) or a countdown like `in 1h30m`. A small notice "

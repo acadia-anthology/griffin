@@ -11,8 +11,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from cogs.economy import _award_gg
 from utils.emojis import emoji as _emoji, partial as _partial_emoji
+from utils.weekly import latest_week_boundary
 
 LOG_WINDOW_MINUTES = 7
+WEEKLY_REPORT_PER_PAGE = 10
 LEADERBOARD_PER_PAGE = 20        # patrons per page on the leaderboard embeds
 TEST_SPRINT_MINUTES = 5         # "Mod Test": sprint managers only, never awards (or deducts) GG
 SCHEDULED_JOIN_MINUTES = 5   # joining window before a scheduled sprint's focus time
@@ -386,6 +388,67 @@ def _has_progress(data: dict) -> bool:
     """True once someone has something countable: a logged final page, or at least one finished book
     saved by Switch Books (even if they never updated the book they switched to)."""
     return data.get("end") is not None or bool(data.get("segments"))
+
+
+def _weekly_report_embed(bot, guild: discord.Guild, week_end: datetime, rows: list, page: int):
+    """One page of the weekly report. `rows` is [[user_id, sprint_count], ...] in display order.
+    Returns (embed, page, total_pages) with `page` clamped into range."""
+    pages = max(1, -(-len(rows) // WEEKLY_REPORT_PER_PAGE))
+    page = max(0, min(page, pages - 1))
+    start = page * WEEKLY_REPORT_PER_PAGE
+    lines = [
+        f"`{start + i + 1}.` **{_uname(guild, uid)}** — {n} sprint{'s' if n != 1 else ''}"
+        for i, (uid, n) in enumerate(rows[start:start + WEEKLY_REPORT_PER_PAGE])
+    ]
+    week_start = week_end - timedelta(days=7)
+    period = (f"{discord.utils.format_dt(_aware(week_start), 'f')} → "
+              f"{discord.utils.format_dt(_aware(week_end), 'f')}")
+    body = "\n".join(lines) or "No one joined a sprint this week."
+    embed = discord.Embed(title=f"{_emoji(bot, 'bargraph')} Weekly Sprint Report",
+                          description=f"{period}\n\n{body}", color=RACE_COLOR)
+    if rows:
+        footer = f"{len(rows)} patron{'s' if len(rows) != 1 else ''}"
+        if pages > 1:
+            footer += f" · Page {page + 1}/{pages}"
+        embed.set_footer(text=footer)
+    return embed, page, pages
+
+
+class WeeklyReportButton(discord.ui.DynamicItem[discord.ui.Button],
+                         template=r"wkrep:(?P<week>\d+):(?P<page>\d+):(?P<way>[pn])"):
+    """Prev/Next on a weekly report. Everything it needs is in its custom_id, so unlike a normal view it
+    never times out and still works after a restart — the report is read hours or days after posting."""
+
+    def __init__(self, week_epoch: int, page: int, way: str, disabled: bool = False):
+        super().__init__(discord.ui.Button(
+            label="◀ Prev" if way == "p" else "Next ▶", style=discord.ButtonStyle.secondary,
+            custom_id=f"wkrep:{week_epoch}:{page}:{way}", disabled=disabled))
+        self.week_epoch, self.page = week_epoch, page
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["week"]), int(match["page"]), match["way"])
+
+    async def callback(self, interaction: discord.Interaction):
+        db = interaction.client.db
+        week_end = datetime.fromtimestamp(self.week_epoch, timezone.utc).replace(tzinfo=None)
+        saved = await db.get_weekly_report(interaction.guild.id, week_end)
+        if not saved or not saved.get("data"):
+            await interaction.response.send_message("That report isn't available any more.", ephemeral=True)
+            return
+        rows = json.loads(saved["data"])
+        embed, page, pages = _weekly_report_embed(interaction.client, interaction.guild, week_end, rows, self.page)
+        await interaction.response.edit_message(embed=embed, view=_weekly_report_view(week_end, page, pages))
+
+
+def _weekly_report_view(week_end: datetime, page: int, pages: int):
+    if pages <= 1:
+        return None
+    epoch = int(week_end.replace(tzinfo=timezone.utc).timestamp())
+    view = discord.ui.View(timeout=None)
+    view.add_item(WeeklyReportButton(epoch, max(page - 1, 0), "p", disabled=page == 0))
+    view.add_item(WeeklyReportButton(epoch, min(page + 1, pages - 1), "n", disabled=page >= pages - 1))
+    return view
 
 
 class SafeView(discord.ui.View):
@@ -1294,6 +1357,7 @@ class Sprints(commands.Cog):
         self._end_message: dict[int, tuple[int, int]] = {}  # guild_id -> (channel_id, message_id)
         self._tasks: set = set()                 # strong refs to background tasks so they aren't GC'd
         self._restored = asyncio.Event()         # set once startup recovery has run (the scheduler waits on it)
+        self._weekly_retry_after: dict = {}      # guild_id -> when to retry a weekly report that failed
 
     def _check_all_logged(self, guild_id: int):
         sprint = self._logging_sprints.get(guild_id)
@@ -1306,6 +1370,7 @@ class Sprints(commands.Cog):
                 task.cancel()
 
     async def cog_load(self):
+        self.bot.add_dynamic_items(WeeklyReportButton)
         self.bot.add_view(JoinSprintView(self, show_patrons=True))     # registered with every button so each
         self.bot.add_view(LogProgressView(self, show_patrons=True))    # custom_id still works after a restart
         self._spawn(self._restore_sprints())
@@ -1313,6 +1378,7 @@ class Sprints(commands.Cog):
 
     def cog_unload(self):
         self.scheduler_tick.cancel()
+        self.bot.remove_dynamic_items(WeeklyReportButton)
 
     def _spawn(self, coro):
         task = self.bot.loop.create_task(coro)
@@ -1945,6 +2011,43 @@ class Sprints(commands.Cog):
     @tasks.loop(seconds=30)
     async def scheduler_tick(self):
         await self._scheduler_pass()
+        try:
+            await self._weekly_report_pass()
+        except Exception:                      # never let the report stop the sprint scheduler
+            traceback.print_exc()
+
+    async def _weekly_report_pass(self, now: datetime | None = None):
+        """Posts last week's report once Monday 06:15 UTC has passed. If Griffin was offline at that
+        moment it posts when it's back; if posting fails it tries again every 10 minutes."""
+        now = now or datetime.utcnow()
+        week_end = latest_week_boundary(now)
+        db = self.bot.db
+        for cfg in await db.get_weekly_report_channels():
+            guild_id = cfg["guild_id"]
+            guild = self.bot.get_guild(guild_id)
+            if not guild or now < self._weekly_retry_after.get(guild_id, now):
+                continue
+            if await db.get_weekly_report(guild_id, week_end):
+                continue
+            try:
+                await self._post_weekly_report(guild, cfg["weekly_report_channel_id"], week_end)
+            except Exception:
+                self._weekly_retry_after[guild_id] = now + timedelta(minutes=10)
+                print(f"weekly sprint report failed for guild {guild_id}:")
+                traceback.print_exc()
+
+    async def _post_weekly_report(self, guild: discord.Guild, channel_id: int, week_end: datetime):
+        channel = await _get_channel(guild, channel_id)
+        if channel is None:
+            raise LookupError(f"can't see the report channel {channel_id}")
+        found = await self.bot.db.get_sprint_participation(
+            guild.id, week_end - timedelta(days=7), week_end, TEST_SPRINT_MINUTES)
+        rows = [[r["user_id"], r["sprints"]] for r in found]
+        rows.sort(key=lambda r: (-r[1], _uname(guild, r[0]).lower()))
+        embed, page, pages = _weekly_report_embed(self.bot, guild, week_end, rows, 0)
+        view = _weekly_report_view(week_end, page, pages)
+        await channel.send(embed=embed, view=view)
+        await self.bot.db.save_weekly_report(guild.id, week_end, json.dumps(rows))
 
     @scheduler_tick.before_loop
     async def _before_scheduler_tick(self):

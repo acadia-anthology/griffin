@@ -101,6 +101,17 @@ class Database:
         await self._execute("ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS level_thresholds TEXT;")
         await self._execute("ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS level_flat_rate INTEGER;")
         await self._execute("ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS sprint_gg INTEGER;")
+        await self._execute("ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS weekly_report_channel_id BIGINT;")
+        # One row per server per week: marks the week as handled, and keeps what was posted so the
+        # report's page buttons keep showing the same numbers.
+        await self._execute("""
+            CREATE TABLE IF NOT EXISTS weekly_sprint_reports (
+                guild_id BIGINT NOT NULL,
+                week_end TIMESTAMP NOT NULL,
+                data TEXT,
+                PRIMARY KEY (guild_id, week_end)
+            )
+        """)
 
         await self._execute("""
             CREATE TABLE IF NOT EXISTS level_tier_roles (
@@ -333,7 +344,7 @@ class Database:
             "SELECT message_rate, message_cooldown, voice_rate, voice_interval, "
             "levelup_channel_id, assets_channel_id, sprint_channel_id, sprint_role_id, "
             "sprint_manager_role_id, sprint_timezone, griffin_manager_role_id, "
-            "level_thresholds, level_flat_rate, sprint_gg, sprint_librarian_ping "
+            "level_thresholds, level_flat_rate, sprint_gg, sprint_librarian_ping, weekly_report_channel_id "
             "FROM guild_config WHERE guild_id = %s",
             guild_id
         )
@@ -356,6 +367,7 @@ class Database:
             "sprint_timezone": None,
             "griffin_manager_role_id": None,
             "sprint_librarian_ping": False,
+            "weekly_report_channel_id": None,
             "level_thresholds": None,
             "level_flat_rate": None,
             "sprint_gg": DEFAULT_SPRINT_GG,
@@ -763,6 +775,43 @@ class Database:
                WHERE s.id = sp.sprint_id AND s.guild_id=%s AND sp.user_id=%s AND LOWER(sp.title)=LOWER(%s)""",
             new_title, guild_id, user_id, old_title)
         return True
+
+    # --- weekly sprint report ---
+
+    async def set_weekly_report_channel(self, guild_id: int, channel_id):          # None turns it off
+        await self._execute("""
+            INSERT INTO guild_config (guild_id, weekly_report_channel_id)
+            VALUES (%s, %s)
+            ON CONFLICT (guild_id)
+            DO UPDATE SET weekly_report_channel_id = %s
+        """, guild_id, channel_id, channel_id)
+
+    async def get_weekly_report_channels(self) -> list:
+        return await self._fetchall(
+            "SELECT guild_id, weekly_report_channel_id FROM guild_config WHERE weekly_report_channel_id IS NOT NULL")
+
+    async def get_weekly_report(self, guild_id: int, week_end) -> Optional[dict]:
+        return await self._fetchone(
+            "SELECT * FROM weekly_sprint_reports WHERE guild_id=%s AND week_end=%s", guild_id, week_end)
+
+    async def save_weekly_report(self, guild_id: int, week_end, data: Optional[str]):
+        """data=None marks a week as handled without anything to page through."""
+        await self._execute("""
+            INSERT INTO weekly_sprint_reports (guild_id, week_end, data) VALUES (%s,%s,%s)
+            ON CONFLICT (guild_id, week_end) DO NOTHING
+        """, guild_id, week_end, data)
+
+    async def get_sprint_participation(self, guild_id: int, start, end, exclude_minutes: int = 5) -> list:
+        """How many sprints each person joined (logged or not) among those that wrapped up in [start, end).
+        A sprint counts for the week its results were posted, so none is missed or counted twice."""
+        return await self._fetchall("""
+            SELECT sp.user_id, COUNT(DISTINCT sp.sprint_id) AS sprints
+            FROM sprint_participants sp
+            JOIN sprints s ON s.id = sp.sprint_id
+            WHERE s.guild_id=%s AND s.end_time >= %s AND s.end_time < %s AND s.duration_minutes <> %s
+            GROUP BY sp.user_id
+            ORDER BY sprints DESC, sp.user_id
+        """, guild_id, start, end, exclude_minutes)
 
     async def get_unlogged_leaderboard(self, guild_id: int, exclude_minutes: int = 5) -> list:
         """Everyone who has joined a sprint and never logged it, most unlogged first (Mod Test sprints skipped)."""
