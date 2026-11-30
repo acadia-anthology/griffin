@@ -15,7 +15,8 @@ from utils.weekly import latest_week_boundary
 
 LOG_WINDOW_MINUTES = 7
 WEEKLY_REPORT_PER_PAGE = 10
-LEADERBOARD_PER_PAGE = 20        # patrons per page on the leaderboard embeds
+LEADERBOARD_PER_PAGE = 10        # patrons per page on the leaderboard embeds
+BOOKS_PER_PAGE = 15              # books per page on /race books and /race stats
 TEST_SPRINT_MINUTES = 5         # "Mod Test": sprint managers only, never awards (or deducts) GG
 SCHEDULED_JOIN_MINUTES = 5   # joining window before a scheduled sprint's focus time
 RACE_COLOR = discord.Color(0x26878D)
@@ -2228,23 +2229,33 @@ class Sprints(commands.Cog):
         pages = stats["total_pages"] or 0
         unlogged = int(stats["unlogged_sprints"] or 0)
 
-        embed = discord.Embed(title=f"{_emoji(self.bot, 'bargraph')} Sprint Stats — {member.display_name}", color=RACE_COLOR)
-        embed.add_field(name="Sprints Completed", value=str(stats["sprints_completed"] or 0))
-        if pages:
-            embed.add_field(name=f"{_emoji(self.bot, 'blankbook')} Pages Read", value=f"{pages:,}")
-        if gg_rate > 0:
-            embed.add_field(name="GG Earned from Sprints", value=f"{gg_earned} GG")
-        if unlogged:
-            embed.add_field(name=f"{_emoji(self.bot, 'griffinlurk')} Unlogged Sprints", value=str(unlogged))
+        def stats_card() -> discord.Embed:       # the numbers repeat on every page of the book list
+            embed = discord.Embed(title=f"{_emoji(self.bot, 'bargraph')} Sprint Stats — {member.display_name}",
+                                  color=RACE_COLOR)
+            embed.add_field(name="Sprints Completed", value=str(stats["sprints_completed"] or 0))
+            if pages:
+                embed.add_field(name=f"{_emoji(self.bot, 'blankbook')} Pages Read", value=f"{pages:,}")
+            if gg_rate > 0:
+                embed.add_field(name="GG Earned from Sprints", value=f"{gg_earned} GG")
+            if unlogged:
+                embed.add_field(name=f"{_emoji(self.bot, 'griffinlurk')} Unlogged Sprints", value=str(unlogged))
+            return embed
+
         books = await self.bot.db.get_user_books(interaction.guild.id, member.id)
+        embeds = []
         if books:
             books.sort(key=lambda b: b["last_used"] or datetime(1970, 1, 1), reverse=True)     # last sprinted first
             counts = {k: sum(1 for b in books if b["status"] == k) for k in ("completed", "dnf", None)}
             header = (f"{_emoji(self.bot, 'books')} Books — {counts['completed']} COM · {counts['dnf']} DNF · "
                       f"{counts[None]} CR")
             lines = [f"`{_STATUS_TAG[b['status']]}` {b['title']}" for b in books]
-            _add_chunked_field(embed, header, lines, "", limit=1000, budget=1800)
-        await interaction.followup.send(embed=embed)
+            for first in range(0, len(lines), BOOKS_PER_PAGE):
+                card = stats_card()
+                _add_chunked_field(card, header, lines[first:first + BOOKS_PER_PAGE], "", limit=1000)
+                embeds.append(card)
+        embeds = embeds or [stats_card()]
+        kwargs = {"view": EmbedPaginatorView(embeds)} if len(embeds) > 1 else {}
+        await interaction.followup.send(embed=embeds[0], **kwargs)
 
     # ── /race leaderboard ────────────────────────────────────────────────────
 
@@ -2261,6 +2272,7 @@ class Sprints(commands.Cog):
             return
 
         gg_rate = await _sprint_gg(self.bot.db, interaction.guild.id)
+        medals = [_emoji(self.bot, "first_place"), _emoji(self.bot, "second_place"), _emoji(self.bot, "third_place")]
         ordinals = ["1ST", "2ND", "3RD"] + [f"{i}TH" for i in range(4, len(rows) + 1)]
         lines = []
         for i, row in enumerate(rows):
@@ -2269,8 +2281,9 @@ class Sprints(commands.Cog):
             sprints = row["sprints_completed"] or 0
             total_pages = row["total_pages"] or 0
             gg_part = f" · Total Sprint GG Earned: {(row['gg_sprints'] or 0) * gg_rate:,} GG" if gg_rate > 0 else ""
+            lead = f"{medals[i]} " if i < 3 and medals[i] else ""
             lines.append(
-                f"**{ordinals[i]} - {name.upper()}**\n"
+                f"{lead}**{ordinals[i]} - {name.upper()}**\n"
                 f"{sprints} Sprint{'s' if sprints != 1 else ''} | "
                 f"Total Pages Logged: {total_pages:,}{gg_part}"
             )
@@ -2552,7 +2565,7 @@ class BooksView(SafeView):
     """/race books — everything you've sprinted with, whether or not it's on your recent list. Pick a book and
     mark it completed or DNF (or put it back to reading). This never touches a sprint's page totals."""
 
-    PAGE = 25                                   # Discord's dropdown limit
+    PAGE = BOOKS_PER_PAGE                       # must stay within Discord's 25-option dropdown limit
 
     def __init__(self, cog, owner_id: int, guild_id: int, books: list, tab: str = "reading"):
         super().__init__(timeout=300)
